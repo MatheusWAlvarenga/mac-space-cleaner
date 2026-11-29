@@ -88,7 +88,7 @@ show_details() {
   printf "   - Downloads: Optionally clear ~/Downloads\n\n"
   
   printf "${ORANGE}2) DEEP CLEANUP (Includes Light +):${NC}\n"
-  printf "   - Xcode: DerivedData, Archives, iOS Support\n"
+  printf "   - Xcode: DerivedData, iOS Support (release archives kept unless requested)\n"
   printf "   - Dev Tools: Gradle, NPM, Cocoapods\n"
   printf "   - Homebrew: Old versions & downloads\n"
   printf "   - Trash: Optionally empty system trash folder\n"
@@ -139,20 +139,22 @@ clean_photos() {
 clean_python_node() {
   log_action "Cleaning Python and Node caches"
 
-  # pip cache
-  if command -v pip &>/dev/null || command -v pip3 &>/dev/null; then
-    if command -v pip &>/dev/null && pip cache purge &>/dev/null; then
-      if [ "$DRY_RUN" -eq 0 ]; then
-        pip cache purge || true
-      else
-        log_warn "(dry-run) Would run 'pip cache purge'"
-      fi
-    else
-      run_rm "$HOME/.cache/pip/*"
-      run_rm "$HOME/.pip/cache/*"
-    fi
+  # Detect the executable without running a destructive command.
+  local pip_cmd
+  if command -v pip &>/dev/null; then
+    pip_cmd=pip
+  elif command -v pip3 &>/dev/null; then
+    pip_cmd=pip3
   else
+    pip_cmd=
+  fi
+
+  if [ -z "$pip_cmd" ]; then
     log_warn "pip not found; skipping pip cleanup"
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    log_warn "(dry-run) Would run '$pip_cmd cache purge'"
+  elif ! "$pip_cmd" cache purge; then
+    log_warn "$pip_cmd cache purge failed; skipping pip cleanup"
   fi
 
   # npm / yarn
@@ -295,7 +297,10 @@ run_rm "$HOME/Library/Application Support/Spotify/PersistentCache/*"
 if [ "$MODE" = "DEEP" ]; then
   log_action "Cleaning Developer Tools"
   run_rm "$HOME/Library/Developer/Xcode/DerivedData/*"
-  run_rm "$HOME/Library/Developer/Xcode/Archives/*"
+  if [ -d "$HOME/Library/Developer/Xcode/Archives" ] &&
+      prompt_yes_no "Delete all Xcode archives? Keep release archives to diagnose crashes in published builds."; then
+    run_rm "$HOME/Library/Developer/Xcode/Archives/*"
+  fi
   run_rm "$HOME/Library/Developer/Xcode/iOS DeviceSupport/*"
   run_rm "$HOME/.gradle/caches"
   run_rm "$HOME/.npm/_cacache"
