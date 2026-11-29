@@ -34,13 +34,49 @@ Key capabilities:
 
 ## Installation
 
-Clone the repository and make the script executable:
+Clone the repository into your home directory and make the script executable:
 
 ```bash
+cd "$HOME"
 git clone https://github.com/MatheusWAlvarenga/mac-space-cleaner.git
 cd mac-space-cleaner
-chmod +x mac_space_cleaner.sh
+chmod +x mac-space-cleaner.sh
 ```
+
+### Set up the `msc` command
+
+Add a zsh alias to run Mac Space Cleaner from any directory in Terminal. This setup does not require `sudo`.
+
+1. Open your zsh configuration:
+
+   ```zsh
+   nano ~/.zshrc
+   ```
+
+2. Add this line at the end. If you cloned the repository elsewhere, replace the path with the full path to your copy of `mac-space-cleaner.sh`.
+
+   ```zsh
+   alias msc='"$HOME/mac-space-cleaner/mac-space-cleaner.sh"'
+   ```
+
+   In Nano, press `Ctrl+O`, then `Enter` to save, and `Ctrl+X` to exit.
+
+3. Reload the configuration and check that the alias is available:
+
+   ```zsh
+   source ~/.zshrc
+   type msc
+   ```
+
+4. Preview a cleanup before running it for real:
+
+   ```zsh
+   msc --dry-run
+   ```
+
+   When you're ready to run an actual cleanup, use `msc` without `--dry-run`.
+
+Keep the repository in place so the alias can find the script and its bundled assets.
 
 ---
 
