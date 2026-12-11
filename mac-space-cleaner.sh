@@ -41,12 +41,218 @@ for arg in "$@"; do
 done
 
 # ---- UTILS ----
+command_exists() {
+  command -v "$1" >/dev/null 2>&1
+}
+
 disk_free() {
-  df -k / | tail -1 | awk '{print $4}'
+  df -k / | awk 'NR==2{print $4}'
 }
 
 human() {
   awk "BEGIN {printf \"%.2f GB\", $1/1024/1024}"
+}
+
+size_kb() {
+  local target="$1"
+  du -sk "$target" 2>/dev/null | awk '{print $1+0}'
+}
+
+sum_paths_kb() {
+  local total=0
+  local target
+  local value
+
+  for target in "$@"; do
+    [ -e "$target" ] || continue
+    value=$(size_kb "$target")
+    total=$((total + value))
+  done
+
+  printf "%s\n" "$total"
+}
+
+print_path_preview() {
+  local limit="$1"
+  shift
+
+  local count=0
+  local target
+  for target in "$@"; do
+    [ -n "$target" ] || continue
+    printf "   - %s\n" "$target"
+    count=$((count + 1))
+    [ "$count" -ge "$limit" ] && break
+  done
+
+  return 0
+}
+
+cleanup_paths() {
+  local target
+  for target in "$@"; do
+    [ -e "$target" ] || continue
+    run_rm_path "$target"
+  done
+
+  return 0
+}
+
+prompt_cleanup_paths() {
+  local label="$1"
+  local question="$2"
+  shift 2
+
+  local existing=()
+  local target
+  for target in "$@"; do
+    [ -e "$target" ] || continue
+    existing+=("$target")
+  done
+
+  if [ "${#existing[@]}" -eq 0 ]; then
+    log_warn "No $label found."
+    return 0
+  fi
+
+  local total_kb
+  total_kb=$(sum_paths_kb "${existing[@]}")
+
+  log_info "$label can reclaim about $(human "$total_kb")"
+  print_path_preview 5 "${existing[@]}"
+
+  if prompt_yes_no "$question"; then
+    log_action "Cleaning $label"
+    cleanup_paths "${existing[@]}"
+  fi
+}
+
+append_if_exists() {
+  local target="$1"
+  local file="$2"
+
+  [ -e "$target" ] || return 0
+  printf "%s\n" "$target" >> "$file"
+}
+
+collect_glob_paths() {
+  local outfile="$1"
+  shift
+
+  local pattern
+  for pattern in "$@"; do
+    # shellcheck disable=SC2086
+    for target in $pattern; do
+      [ -e "$target" ] || continue
+      printf "%s\n" "$target" >> "$outfile"
+    done
+  done
+
+  return 0
+}
+
+find_project_artifact_paths() {
+  local outfile="$1"
+  : > "$outfile"
+
+  local workspace_roots=(
+    "$HOME/projects"
+    "$HOME/dev"
+    "$HOME/workspace"
+    "$HOME/Documents"
+  )
+
+  local root
+  for root in "${workspace_roots[@]}"; do
+    [ -d "$root" ] || continue
+    find "$root" -mindepth 2 -maxdepth 7 -type d \
+      \( \
+        -name node_modules -o \
+        -path '*/ios/Pods' -o \
+        -path '*/ios/build' -o \
+        -path '*/android/build' -o \
+        -path '*/android/.gradle' -o \
+        -path '*/android/app/build' -o \
+        -path '*/android/app/.cxx' \
+      \) -prune -print 2>/dev/null >> "$outfile"
+  done
+
+  if [ -s "$outfile" ]; then
+    sort -u "$outfile" -o "$outfile"
+  fi
+
+  return 0
+}
+
+cleanup_mediaanalysisd_cache() {
+  prompt_cleanup_paths \
+    "macOS media analysis cache" \
+    "Remove the macOS media analysis cache?" \
+    "$HOME/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches"
+}
+
+cleanup_android_emulators() {
+  local temp_file
+  temp_file=$(mktemp)
+
+  collect_glob_paths "$temp_file" \
+    "$HOME/.android/avd/*.avd" \
+    "$HOME/.android/avd/*.ini" \
+    "$HOME/Library/Android/sdk/system-images/*"
+
+  if [ ! -s "$temp_file" ]; then
+    rm -f "$temp_file"
+    log_warn "No Android emulators or SDK system images found."
+    return 0
+  fi
+
+  local targets=()
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    targets+=("$line")
+  done < "$temp_file"
+  rm -f "$temp_file"
+
+  prompt_cleanup_paths \
+    "Android emulators and SDK system images" \
+    "Remove Android emulators and local SDK system images?" \
+    "${targets[@]}"
+}
+
+cleanup_tool_state_caches() {
+  prompt_cleanup_paths \
+    "Codex local session history" \
+    "Remove Codex session history from ~/.codex/sessions?" \
+    "$HOME/.codex/sessions"
+
+  prompt_cleanup_paths \
+    "VS Code workspace storage" \
+    "Remove VS Code workspaceStorage state?" \
+    "$HOME/Library/Application Support/Code/User/workspaceStorage"
+}
+
+cleanup_project_dev_bloat() {
+  local temp_file
+  temp_file=$(mktemp)
+  find_project_artifact_paths "$temp_file"
+
+  if [ ! -s "$temp_file" ]; then
+    rm -f "$temp_file"
+    log_warn "No reinstallable project artifacts found in common workspace folders."
+    return 0
+  fi
+
+  local targets=()
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    targets+=("$line")
+  done < "$temp_file"
+  rm -f "$temp_file"
+
+  prompt_cleanup_paths \
+    "project dependency and build artifacts" \
+    "Remove reinstallable project dependencies and build artifacts?" \
+    "${targets[@]}"
 }
 
 prompt_yes_no() {
@@ -54,24 +260,183 @@ prompt_yes_no() {
   [[ "$ans" =~ ^[yYsS]$ ]]
 }
 
-run_rm() {
+# Remove all contents from a directory (including dotfiles), without removing the directory itself.
+run_rm_dir_contents() {
+  local dir="$1"
+
+  if [ ! -d "$dir" ]; then
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log_warn "(dry-run) Would clear: $dir"
+    return 0
+  fi
+
+  # shellcheck disable=SC2035
+  rm -rf "$dir"/* "$dir"/.[!.]* "$dir"/..?* 2>/dev/null || true
+}
+
+run_rm_path() {
   local target="$1"
   if [ "$DRY_RUN" -eq 0 ]; then
-    if [[ "$target" == *"*"* ]]; then
-      find "${target%/*}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-    else
-      rm -rf "$target" 2>/dev/null || true
-    fi
+    rm -rf "$target" 2>/dev/null || true
   else
     log_warn "(dry-run) Would remove: $target"
   fi
 }
 
+cleanup_dirs() {
+  local title="$1"
+  shift
+
+  log_action "$title"
+  local dir
+  for dir in "$@"; do
+    run_rm_dir_contents "$dir"
+  done
+}
+
+cleanup_downloads_old_files() {
+  local days="$1"
+  local downloads_dir="$HOME/Downloads"
+
+  if [ ! -d "$downloads_dir" ]; then
+    log_warn "$downloads_dir does not exist."
+    return 0
+  fi
+
+  if ! find "$downloads_dir" -mindepth 1 -mtime +"$days" -print -quit 2>/dev/null | grep -q .; then
+    log_warn "No files older than $days days found in $downloads_dir"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log_warn "(dry-run) Would remove files older than $days days in $downloads_dir"
+    return 0
+  fi
+
+  find "$downloads_dir" -mindepth 1 -mtime +"$days" -exec rm -rf {} + 2>/dev/null || true
+}
+
+run_deep_cleanup() {
+  cleanup_dirs "Cleaning Developer Tools" \
+    "$HOME/Library/Developer/Xcode/DerivedData" \
+    "$HOME/Library/Developer/Xcode/Archives" \
+    "$HOME/Library/Developer/Xcode/iOS DeviceSupport" \
+    "$HOME/.gradle/caches" \
+    "$HOME/.npm/_cacache" \
+    "$HOME/.cache/yarn" \
+    "$HOME/Library/Caches/Yarn" \
+    "$HOME/Library/pnpm/store" \
+    "$HOME/.cocoapods/repos"
+
+  cleanup_mediaanalysisd_cache
+  cleanup_project_dev_bloat
+
+  if command_exists brew; then
+    log_action "Running Homebrew Cleanup"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      brew cleanup -s >/dev/null 2>&1 || true
+      brew autoremove >/dev/null 2>&1 || true
+    else
+      log_warn "(dry-run) Would run: brew cleanup -s && brew autoremove"
+    fi
+  fi
+
+  if command_exists docker && prompt_yes_no "Cleanup unused Docker system data?"; then
+    log_action "Pruning Docker"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      docker system prune -af --volumes >/dev/null 2>&1 || true
+    else
+      log_warn "(dry-run) Would run: docker system prune -af --volumes"
+    fi
+  fi
+
+  if prompt_yes_no "Empty Trash?"; then
+    empty_trash
+  fi
+
+  if [ -d "$HOME/Downloads" ]; then
+    if find "$HOME/Downloads" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+      if prompt_yes_no "Delete all files in your Downloads folder ($HOME/Downloads)?"; then
+        log_action "Removing contents of Downloads"
+        run_rm_dir_contents "$HOME/Downloads"
+      fi
+    else
+      log_warn "No files found in $HOME/Downloads"
+    fi
+  else
+    log_warn "$HOME/Downloads does not exist."
+  fi
+}
+
+run_aggressive_cleanup() {
+  log_info "Running aggressive cleanup (includes Deep)"
+  run_deep_cleanup
+
+  cleanup_android_emulators
+  cleanup_tool_state_caches
+
+  if command_exists xcrun && prompt_yes_no "Delete unavailable Xcode simulators?"; then
+    log_action "Removing unavailable simulators"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      xcrun simctl delete unavailable >/dev/null 2>&1 || true
+    else
+      log_warn "(dry-run) Would run: xcrun simctl delete unavailable"
+    fi
+  fi
+
+  if prompt_yes_no "Clean CoreSimulator caches and devices?"; then
+    cleanup_dirs "Cleaning CoreSimulator caches" \
+      "$HOME/Library/Developer/CoreSimulator/Caches" \
+      "$HOME/Library/Developer/CoreSimulator/Devices"
+  fi
+
+  if prompt_yes_no "Delete iPhone/iPad local backups (MobileSync)?"; then
+    cleanup_dirs "Cleaning MobileSync backups" \
+      "$HOME/Library/Application Support/MobileSync/Backup"
+  fi
+
+  if command_exists tmutil && prompt_yes_no "Delete all local Time Machine snapshots? (sudo required)"; then
+    log_action "Removing local Time Machine snapshots"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      local snapshots
+      snapshots=$(tmutil listlocalsnapshots / 2>/dev/null | awk -F. '/com.apple.TimeMachine/ {print $4}')
+      if [ -n "$snapshots" ]; then
+        while IFS= read -r snap; do
+          [ -n "$snap" ] || continue
+          sudo tmutil deletelocalsnapshots "$snap" >/dev/null 2>&1 || true
+        done <<< "$snapshots"
+      else
+        log_warn "No local Time Machine snapshots found."
+      fi
+    else
+      log_warn "(dry-run) Would run: tmutil listlocalsnapshots / + sudo tmutil deletelocalsnapshots <date>"
+    fi
+  fi
+
+  if prompt_yes_no "Delete old macOS update cache in /Library/Updates? (sudo required)"; then
+    log_action "Cleaning macOS update cache"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      sudo rm -rf /Library/Updates/* /Library/Updates/.[!.]* /Library/Updates/..?* >/dev/null 2>&1 || true
+    else
+      log_warn "(dry-run) Would clear: /Library/Updates"
+    fi
+  fi
+
+  if prompt_yes_no "Delete files older than 30 days in Downloads?"; then
+    log_action "Cleaning old files from Downloads"
+    cleanup_downloads_old_files 30
+  fi
+}
+
 empty_trash() {
   if [ "$DRY_RUN" -eq 0 ]; then
-    log_action "Emptying Trash via System Events"
-    osascript -e 'tell application "Finder" to empty trash' 2>/dev/null || true
-    rm -rf "$HOME/.Trash/"* 2>/dev/null || true
+    log_action "Emptying Trash"
+    rm -rf "$HOME/.Trash"/* "$HOME/.Trash"/.[!.]* "$HOME/.Trash"/..?* 2>/dev/null || true
+    # Best-effort for external volumes trash
+    run_rm_path "/Volumes/*/.Trashes/*"
   else
     log_warn "(dry-run) Would empty trash"
   fi
@@ -82,19 +447,29 @@ show_details() {
   printf "   ${BLUE}CLEANING DETAILS${NC}\n"
   printf "${BLUE}%s${NC}\n" "------------------------------------------"
   printf "${GREEN}1) LIGHT CLEANUP:${NC}\n"
-  printf "   - User Caches (~/Library/Caches)\n"
-  printf "   - System Logs (~/Library/Logs)\n"
+  printf "   - User app caches and temporary files\n"
+  printf "   - System/user logs and crash reports\n"
+  printf "   - QuickLook thumbnails and browser caches\n"
   printf "   - Telegram/Spotify temporary caches\n\n"
-  printf "   - Downloads: Optionally clear ~/Downloads\n\n"
-  
+
   printf "${ORANGE}2) DEEP CLEANUP (Includes Light +):${NC}\n"
   printf "   - Xcode: DerivedData, Archives, iOS Support\n"
-  printf "   - Dev Tools: Gradle, NPM, Cocoapods\n"
-  printf "   - Homebrew: Old versions & downloads\n"
-  printf "   - Docker: Prune system & volumes\n"
-  printf "   - Trash: Optionally empty system trash folder\n"
-  printf "   - Downloads: Optionally clear ~/Downloads\n"
-  printf "   - RAM: Purge inactive memory\n"
+  printf "   - Dev tools: Gradle, NPM, Yarn, pnpm, Cocoapods\n"
+  printf "   - macOS: mediaanalysisd cache\n"
+  printf "   - Projects: node_modules, Pods, Android/iOS build artifacts\n"
+  printf "   - Homebrew: old versions & downloads\n"
+  printf "   - Docker: prune system & volumes\n"
+  printf "   - Trash: optionally empty\n"
+  printf "   - Downloads: optionally clear\n"
+  printf "\n${RED}3) AGGRESSIVE CLEANUP (Includes Deep +):${NC}\n"
+  printf "   - Android emulators and SDK system images\n"
+  printf "   - Codex sessions and VS Code workspaceStorage\n"
+  printf "   - Xcode unavailable simulators\n"
+  printf "   - CoreSimulator caches/devices\n"
+  printf "   - Local iPhone/iPad backups (MobileSync)\n"
+  printf "   - Local Time Machine snapshots (sudo)\n"
+  printf "   - macOS update cache in /Library/Updates (sudo)\n"
+  printf "   - Downloads files older than 30 days\n"
   printf "${BLUE}%s${NC}\n\n" "------------------------------------------"
 }
 
@@ -113,16 +488,18 @@ while true; do
   log_info "Select cleaning mode:"
   printf "${GREEN}1) Light${NC}: Basic caches and logs\n"
   printf "${ORANGE}2) Deep${NC}: Dev tools (Xcode, Docker, Brew)\n"
-  echo "3) Details: View process breakdown"
-  echo "4) Cancel"
-  read -r -p "Option [1-4]: " opt
+  printf "${RED}3) Aggressive${NC}: Deep + snapshots/backups/updates cache\n"
+  echo "4) Details: View process breakdown"
+  echo "5) Cancel"
+  read -r -p "Option [1-5]: " opt
 
   case "$opt" in
     1) MODE="LIGHT"; break ;;
     2) MODE="DEEP"; break ;;
-    3) show_details ;;
-    4) log_info "Operation cancelled by user."; exit 0 ;;
-    *) log_warn "Invalid option. Please choose 1-4." ;;
+    3) MODE="AGGRESSIVE"; break ;;
+    4) show_details ;;
+    5) log_info "Operation cancelled by user."; exit 0 ;;
+    *) log_warn "Invalid option. Please choose 1-5." ;;
   esac
 done
 
@@ -132,57 +509,23 @@ done
 log_info "Starting $MODE cleanup..."
 
 # --- LIGHT CLEAN ---
-log_action "Cleaning User Caches and Logs"
-run_rm "$HOME/Library/Caches/*"
-run_rm "$HOME/Library/Logs/*"
-run_rm "$HOME/Library/Application Support/Telegram Desktop/tdata/user_data/cache/*"
-run_rm "$HOME/Library/Application Support/Spotify/PersistentCache/*"
+cleanup_dirs "Cleaning User Caches and Logs" \
+  "$HOME/Library/Caches" \
+  "$HOME/Library/Logs" \
+  "$HOME/Library/Application Support/Telegram Desktop/tdata/user_data/cache" \
+  "$HOME/Library/Application Support/Spotify/PersistentCache" \
+  "$HOME/Library/Safari/Favicon Cache" \
+  "$HOME/Library/Containers/com.apple.Safari/Data/Library/Caches" \
+  "$HOME/Library/Caches/Google/Chrome" \
+  "$HOME/Library/Caches/BraveSoftware/Brave-Browser" \
+  "$HOME/Library/Caches/com.apple.QuickLook.thumbnailcache" \
+  "$HOME/Library/Logs/DiagnosticReports"
 
 # --- DEEP CLEAN ---
 if [ "$MODE" = "DEEP" ]; then
-  log_action "Cleaning Developer Tools"
-  run_rm "$HOME/Library/Developer/Xcode/DerivedData/*"
-  run_rm "$HOME/Library/Developer/Xcode/Archives/*"
-  run_rm "$HOME/Library/Developer/Xcode/iOS DeviceSupport/*"
-  run_rm "$HOME/.gradle/caches"
-  run_rm "$HOME/.npm/_cacache"
-  run_rm "$HOME/.cocoapods/repos"
-
-  if command -v brew &>/dev/null; then
-    log_action "Running Homebrew Cleanup"
-    if [ "$DRY_RUN" -eq 0 ]; then
-      brew cleanup -s &>/dev/null
-      brew autoremove &>/dev/null
-    fi
-  fi
-
-  if command -v docker &>/dev/null && prompt_yes_no "Cleanup unused Docker system data?"; then
-    log_action "Pruning Docker"
-    docker system prune -f
-  fi
-
-  if prompt_yes_no "Empty Trash?"; then
-    empty_trash
-  fi
-
-  if [ -d "$HOME/Downloads" ]; then
-    COUNT=$(find "$HOME/Downloads" -mindepth 1 -maxdepth 1 -print0 2>/dev/null | awk 'BEGIN{RS="\0";c=0} {if(length($0)>0) c++} END{print c}')
-    if [ "$COUNT" -eq 0 ]; then
-      log_warn "No files found in $HOME/Downloads"
-    else
-      if prompt_yes_no "Delete all files in your Downloads folder ($HOME/Downloads)?"; then
-        log_action "Removing contents of Downloads"
-        run_rm "$HOME/Downloads/*"
-      fi
-    fi
-  else
-    log_warn "$HOME/Downloads does not exist."
-  fi
-
-  if [ "$DRY_RUN" -eq 0 ]; then
-    log_action "Purging inactive RAM"
-    sudo purge || log_warn "Sudo privileges required for RAM purge"
-  fi
+  run_deep_cleanup
+elif [ "$MODE" = "AGGRESSIVE" ]; then
+  run_aggressive_cleanup
 fi
 
 # =============================
@@ -194,23 +537,12 @@ FREED=$((SPACE_AFTER - SPACE_BEFORE))
 printf "\n${BLUE}==========================================${NC}\n"
 log_info "Cleanup Completed"
 if [ "$FREED" -le 0 ]; then
-  log_success "System was already clean."
+  log_success "System was already clean or reclaimed space is not yet visible."
 else
   log_success "Total space freed: $(human "$FREED")"
 fi
 
-log_info "Tip: Restarting your Mac will help clear system temp files."
+log_info "Tip: Restarting your Mac can help release temporary system resources."
 printf "${BLUE}==========================================${NC}\n\n"
-
-# =============================
-# REBOOT OPTION
-# =============================
-if [ "$DRY_RUN" -eq 0 ] && prompt_yes_no "Would you like to restart your Mac now?"; then
-  log_action "Restarting in 5 seconds (Press Ctrl+C to abort)"
-  sleep 5
-  sudo shutdown -r now
-else
-  log_success "Cleanup finished. Have a great day!"
-fi
 
 exit 0

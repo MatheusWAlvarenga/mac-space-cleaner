@@ -20,6 +20,9 @@ This tool is intended for developers who see large, unexplained "System Data" or
 Key capabilities:
 
 - `--dry-run` simulation mode (no files are removed)
+- Auto-detects reinstallable project bloat in common workspace roots such as `~/projects`, `~/dev`, `~/workspace`, and `~/Documents`
+- Targets high-yield cleanup areas like `mediaanalysisd`, `node_modules`, `ios/Pods`, Android build folders, emulators, and SDK system images
+- Offers optional cleanup for heavy local tool state such as Codex sessions and VS Code `workspaceStorage`
 - Final report showing reclaimed space and optional reboot prompt
 
 ---
@@ -39,7 +42,7 @@ Clone the repository and make the script executable:
 ```bash
 git clone https://github.com/MatheusWAlvarenga/mac-space-cleaner.git
 cd mac-space-cleaner
-chmod +x mac_space_cleaner.sh
+chmod +x mac-space-cleaner.sh
 ```
 
 ---
@@ -60,6 +63,14 @@ To perform the actual cleanup, run without `--dry-run`:
 
 The script will present an interactive menu and show estimated sizes before any deletion.
 
+Common high-yield areas now covered by the script include:
+
+- macOS media analysis cache in `~/Library/Containers/com.apple.mediaanalysisd`
+- Reinstallable project dependencies such as `node_modules` and `ios/Pods`
+- Android native build output such as `android/app/build`, `android/app/.cxx`, and `android/.gradle`
+- Android emulators in `~/.android/avd` and SDK system images in `~/Library/Android/sdk/system-images`
+- Optional local tool state like `~/.codex/sessions` and VS Code `workspaceStorage`
+
 ---
 
 ## Screenshots
@@ -72,6 +83,8 @@ The script will present an interactive menu and show estimated sizes before any 
 - Estimated disk space before deletion
 - Interactive confirmations
 - Final cleanup report
+- Deep mode now includes project artifact discovery and `mediaanalysisd`
+- Aggressive mode adds Android emulator/system image cleanup plus optional Codex and VS Code state cleanup
 
 ---
 
@@ -102,7 +115,6 @@ Please follow standard GitHub contribution workflows and include documentation f
 ## Roadmap
 
 - Add a whitelist to exclude specific folders
-- Scan multiple directories (e.g., `~/dev`, `~/projects`)
 - Export a cleanup report to a file
 - Add scheduled execution / cron support
 - Provide a `zsh` plugin or Homebrew formula
