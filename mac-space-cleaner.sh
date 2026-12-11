@@ -322,7 +322,6 @@ cleanup_downloads_old_files() {
 run_deep_cleanup() {
   cleanup_dirs "Cleaning Developer Tools" \
     "$HOME/Library/Developer/Xcode/DerivedData" \
-    "$HOME/Library/Developer/Xcode/Archives" \
     "$HOME/Library/Developer/Xcode/iOS DeviceSupport" \
     "$HOME/.gradle/caches" \
     "$HOME/.npm/_cacache" \
@@ -330,6 +329,11 @@ run_deep_cleanup() {
     "$HOME/Library/Caches/Yarn" \
     "$HOME/Library/pnpm/store" \
     "$HOME/.cocoapods/repos"
+
+  if [ -d "$HOME/Library/Developer/Xcode/Archives" ] &&
+      prompt_yes_no "Delete all Xcode archives? Keep release archives to diagnose crashes in published builds."; then
+    run_rm_dir_contents "$HOME/Library/Developer/Xcode/Archives"
+  fi
 
   cleanup_mediaanalysisd_cache
   cleanup_project_dev_bloat
@@ -344,13 +348,24 @@ run_deep_cleanup() {
     fi
   fi
 
-  if command_exists docker && prompt_yes_no "Cleanup unused Docker system data?"; then
-    log_action "Pruning Docker"
-    if [ "$DRY_RUN" -eq 0 ]; then
-      docker system prune -af --volumes >/dev/null 2>&1 || true
-    else
-      log_warn "(dry-run) Would run: docker system prune -af --volumes"
-    fi
+  if prompt_yes_no "Include Docker cleanup (stop/prune)?"; then
+    clean_docker
+  fi
+
+  if prompt_yes_no "Include Photos cache cleanup (container caches)?"; then
+    clean_photos
+  fi
+
+  if prompt_yes_no "Include Python/Node caches (pip/npm/yarn)?"; then
+    clean_python_node
+  fi
+
+  if prompt_yes_no "Include additional system cleanup (caches, local snapshots)?"; then
+    clean_system_extra
+  fi
+
+  if prompt_yes_no "Scan a custom directory for additional project artifacts?"; then
+    clean_project_dirs
   fi
 
   if prompt_yes_no "Empty Trash?"; then
@@ -453,7 +468,7 @@ show_details() {
   printf "   - Telegram/Spotify temporary caches\n\n"
 
   printf "${ORANGE}2) DEEP CLEANUP (Includes Light +):${NC}\n"
-  printf "   - Xcode: DerivedData, Archives, iOS Support\n"
+  printf "   - Xcode: DerivedData, iOS Support (archives only on request)\n"
   printf "   - Dev tools: Gradle, NPM, Yarn, pnpm, Cocoapods\n"
   printf "   - macOS: mediaanalysisd cache\n"
   printf "   - Projects: node_modules, Pods, Android/iOS build artifacts\n"
@@ -471,6 +486,162 @@ show_details() {
   printf "   - macOS update cache in /Library/Updates (sudo)\n"
   printf "   - Downloads files older than 30 days\n"
   printf "${BLUE}%s${NC}\n\n" "------------------------------------------"
+}
+
+# ---- EXTRA CLEANERS ----
+clean_docker() {
+  if ! command -v docker &>/dev/null; then
+    log_warn "Docker not installed or not in PATH; skipping Docker cleanup"
+    return
+  fi
+
+  log_action "Checking Docker state"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log_warn "(dry-run) Would list containers, images, volumes and perform pruning"
+    docker ps -a --format "table {{.ID}}\t{{.Image}}\t{{.Status}}" 2>/dev/null || true
+    docker images --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}" 2>/dev/null || true
+    return
+  fi
+
+  if prompt_yes_no "Stop all running Docker containers?"; then
+    docker ps -q | xargs -r docker stop || true
+  fi
+
+  if prompt_yes_no "Remove all stopped containers and dangling images (docker system prune)?"; then
+    docker system prune -af || true
+  fi
+
+  if prompt_yes_no "Remove unused volumes?"; then
+    docker volume prune -f || true
+  fi
+}
+
+clean_photos() {
+  # remove known Photos caches in user container paths (safe targets)
+  log_action "Cleaning Photos caches (container caches and thumbnails)"
+  run_rm_dir_contents "$HOME/Library/Containers/com.apple.Photos/Data/Library/Caches"
+  run_rm_dir_contents "$HOME/Library/Containers/com.apple.ImageKit.References/Data/Library/Caches"
+  run_rm_dir_contents "$HOME/Library/Caches/com.apple.Photos"
+  if prompt_yes_no "Remove Photos app previews inside your Photos Library (may force regenerate)?"; then
+    run_rm_dir_contents "$HOME/Pictures/Photos Library.photoslibrary/resources/previews"
+  fi
+}
+
+clean_python_node() {
+  log_action "Cleaning Python and Node caches"
+
+  # Detect the executable without running a destructive command.
+  local pip_cmd
+  if command -v pip &>/dev/null; then
+    pip_cmd=pip
+  elif command -v pip3 &>/dev/null; then
+    pip_cmd=pip3
+  else
+    pip_cmd=
+  fi
+
+  if [ -z "$pip_cmd" ]; then
+    log_warn "pip not found; skipping pip cleanup"
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    log_warn "(dry-run) Would run '$pip_cmd cache purge'"
+  elif ! "$pip_cmd" cache purge; then
+    log_warn "$pip_cmd cache purge failed; skipping pip cleanup"
+  fi
+
+  # npm / yarn
+  if command -v npm &>/dev/null; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      npm cache clean --force &>/dev/null || run_rm_path "$HOME/.npm/_cacache"
+    else
+      log_warn "(dry-run) Would run 'npm cache clean --force' or remove ~/.npm/_cacache"
+    fi
+  fi
+
+  if command -v yarn &>/dev/null; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      yarn cache clean --all &>/dev/null || true
+    else
+      log_warn "(dry-run) Would run 'yarn cache clean --all'"
+    fi
+  fi
+
+  if prompt_yes_no "Search and remove common __pycache__ and .pytest_cache directories under your home (dangerous)?"; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      find "$HOME" -type d \( -name "__pycache__" -o -name ".pytest_cache" \) -prune -exec rm -rf {} + 2>/dev/null || true
+    else
+      log_warn "(dry-run) Would find and remove __pycache__ and .pytest_cache under $HOME"
+    fi
+  fi
+}
+
+clean_system_extra() {
+  log_action "Cleaning additional system caches and local snapshots"
+
+  # Private var folders (safe to clear cache subpaths)
+  if prompt_yes_no "Clear /private/var/folders/* caches (requires sudo)?"; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      sudo rm -rf /private/var/folders/*/C/com.apple.Safari/* 2>/dev/null || true
+      sudo rm -rf /private/var/folders/*/0/com.apple.Safari/* 2>/dev/null || true
+      sudo rm -rf /private/var/folders/*/*/C/* 2>/dev/null || true
+    else
+      log_warn "(dry-run) Would remove selective caches under /private/var/folders"
+    fi
+  fi
+
+  # System caches (requires sudo)
+  if prompt_yes_no "Clear system caches in /Library/Caches (requires sudo)?"; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      sudo rm -rf /Library/Caches/* 2>/dev/null || true
+    else
+      log_warn "(dry-run) Would remove /Library/Caches/*"
+    fi
+  fi
+
+  # Time Machine local snapshots
+  if command -v tmutil &>/dev/null; then
+    if prompt_yes_no "Remove local Time Machine snapshots? (requires sudo)"; then
+      if [ "$DRY_RUN" -eq 0 ]; then
+        SNAPSHOTS=$(tmutil listlocalsnapshots / 2>/dev/null | awk -F. '{print $1}' )
+        for s in $SNAPSHOTS; do
+          sudo tmutil deletelocalsnapshots "$s" || true
+        done
+      else
+        log_warn "(dry-run) Would list and delete local Time Machine snapshots via tmutil"
+      fi
+    fi
+  fi
+}
+
+clean_project_dirs() {
+  log_action "Scanning projects for node_modules and common build artifacts"
+
+  read -r -p "Base directory to scan (default: $HOME): " BASE_DIR
+  BASE_DIR=${BASE_DIR:-$HOME}
+
+  if [ ! -d "$BASE_DIR" ]; then
+    log_warn "$BASE_DIR does not exist; aborting project scan"
+    return
+  fi
+
+  # find common project artifact directories
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log_warn "(dry-run) Would search for node_modules, __pycache__, .venv, .pytest_cache, dist, build under $BASE_DIR"
+  fi
+
+  find "$BASE_DIR" -type d \( -name "node_modules" -o -name "__pycache__" -o -name ".venv" -o -name ".pytest_cache" -o -name "dist" -o -name "build" \) -prune 2>/dev/null |
+  while IFS= read -r dir; do
+    # show relative path for readability
+    rel=${dir/#$HOME/~}
+    size=$(du -sh "$dir" 2>/dev/null | awk '{print $1}')
+    printf "\nFound: %s (%s)\n" "$rel" "$size"
+    if prompt_yes_no "Delete this folder?"; then
+      run_rm_path "$dir"
+    else
+      log_info "Skipped $rel"
+    fi
+  done
+
+  log_info "Project scan finished"
 }
 
 # =============================
